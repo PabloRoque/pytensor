@@ -59,6 +59,7 @@ from pytensor.tensor.shape import (
     shape_padright,
     shape_tuple,
     specify_broadcastable,
+    specify_shape,
 )
 from pytensor.tensor.type import (
     TensorType,
@@ -1186,7 +1187,10 @@ def tril(m, k=0):
             [55, 56, 57, 58,  0]]])
 
     """
-    return m * tri(*m.shape[-2:], k=k, dtype=m.dtype)
+    m = as_tensor_variable(m)
+    rows, cols = m.shape[-2], m.shape[-1]
+    mask = specify_shape(tri(rows, cols, k=k, dtype=m.dtype), (rows, cols))
+    return m * mask
 
 
 def triu(m, k=0):
@@ -1229,7 +1233,10 @@ def triu(m, k=0):
             [ 0,  0,  0, 58, 59]]])
 
     """
-    return m * (constant(1, dtype=m.dtype) - tri(*m.shape[-2:], k=k - 1, dtype=m.dtype))
+    m = as_tensor_variable(m)
+    rows, cols = m.shape[-2], m.shape[-1]
+    mask = specify_shape(tri(rows, cols, k=k - 1, dtype=m.dtype), (rows, cols))
+    return m * (constant(1, dtype=m.dtype) - mask)
 
 
 def tril_indices(

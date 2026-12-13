@@ -1160,6 +1160,34 @@ class TestTriangle:
             with pytest.raises(ValueError, match="must be two dimensional"):
                 fn(m)
 
+    @pytest.mark.parametrize("fn, np_fn", [(tril, np.tril), (triu, np.triu)])
+    @pytest.mark.parametrize(
+        "shape", [(1, 1), (3, 3), (2, 4), (4, 1), (None, None), (5, 1, 1), (2, 3, 3)]
+    )
+    @pytest.mark.parametrize("k", [-1, 0, 1])
+    def test_tril_triu_static_shape(self, fn, np_fn, shape, k):
+        x = tensor("x", shape=shape, dtype="float64")
+        out = fn(x, k)
+        assert out.type.shape == x.type.shape
+
+        x_val = np.random.default_rng(0).normal(size=[s or 3 for s in shape])
+        np.testing.assert_allclose(out.eval({x: x_val}), np_fn(x_val, k))
+
+    @pytest.mark.parametrize("fn, np_fn", [(tril, np.tril), (triu, np.triu)])
+    def test_tril_triu_rebuild_with_new_shape(self, fn, np_fn):
+        x = tensor("x", shape=(3, 3), dtype="float64")
+        y = tensor("y", shape=(None, None), dtype="float64")
+        out = clone_replace(fn(x), {x: y}, rebuild_strict=False)
+        assert out.type.shape == (None, None)
+
+        y_val = np.arange(16.0).reshape(4, 4)
+        np.testing.assert_allclose(out.eval({y: y_val}), np_fn(y_val))
+
+    def test_tril_static_shape_in_vectorized_gradient(self):
+        x = tensor("x", shape=(1, 1), dtype="float64")
+        g = grad(pytensor.tensor.linalg.cholesky(x).sum(), x)
+        assert g.type.shape == (1, 1)
+
 
 class TestNonzero:
     def test_nonzero(self):
