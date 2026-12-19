@@ -109,6 +109,151 @@ def test_diag_of_blockdiag():
     )
 
 
+REWRITES = ("ShapeOpt", "canonicalize")
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(lambda m: pt.diagonal(m, offset=-1), id="subdiagonal"),
+        pytest.param(lambda m: pt.diagonal(m, offset=1), id="superdiagonal"),
+    ],
+)
+def test_diag_of_blockdiag_off_diagonal_is_not_rewritten(build):
+    # Static square blocks, so only the offset or the axes keep the rewrite from applying
+    a = pt.matrix("a", shape=(2, 2))
+    b = pt.matrix("b", shape=(3, 3))
+    out = build(pt.linalg.block_diag(a, b))
+
+    result = RewriteTester([a, b], [out], include=REWRITES)
+    result.assert_graph(out)
+    rng = np.random.default_rng(0)
+    result.assert_eval(*(rng.normal(size=s).astype(a.dtype) for s in ((2, 2), (3, 3))))
+
+
+def test_diag_of_blockdiag_other_axes_are_not_rewritten():
+    # A diagonal over a batch axis and a matrix axis
+    a = pt.tensor3("a", shape=(2, 2, 2))
+    b = pt.tensor3("b", shape=(2, 3, 3))
+    out = pt.diagonal(pt.linalg.block_diag(a, b), axis1=0, axis2=1)
+
+    result = RewriteTester([a, b], [out], include=REWRITES)
+    result.assert_graph(out)
+    rng = np.random.default_rng(0)
+    result.assert_eval(
+        *(rng.normal(size=s).astype(a.dtype) for s in ((2, 2, 2), (2, 3, 3)))
+    )
+
+
+def test_diag_of_blockdiag_rectangular_blocks_are_not_rewritten():
+    a = pt.matrix("a")
+    b = pt.matrix("b")
+    out = pt.diagonal(pt.linalg.block_diag(a, b))
+
+    result = RewriteTester([a, b], [out], include=REWRITES)
+    result.assert_graph(out)
+    rng = np.random.default_rng(0)
+    result.assert_eval(*(rng.normal(size=s).astype(a.dtype) for s in ((2, 3), (1, 1))))
+
+
+def test_diag_of_blockdiag_blocks_square_by_construction():
+    x = pt.matrix("x")
+    y = pt.matrix("y")
+    xxt, yty = pt.dot(x, x.mT), pt.dot(y.mT, y)
+    out = pt.diagonal(pt.linalg.block_diag(xxt, yty))
+
+    result = RewriteTester([x, y], [out], include=REWRITES)
+    result.assert_graph(pt.concatenate([pt.diagonal(xxt), pt.diagonal(yty)]))
+    rng = np.random.default_rng(0)
+    result.assert_eval(*(rng.normal(size=s).astype(x.dtype) for s in ((2, 3), (4, 3))))
+
+
+def test_diag_of_blockdiag_rectangular_static_blocks():
+    # The wrong result would have the right length, so static shapes alone don't catch it.
+    # Only values are checked: a correct rewrite of this graph would also be valid.
+    a = pt.matrix("a", shape=(2, 3))
+    b = pt.matrix("b", shape=(1, 1))
+    out = pt.diagonal(pt.linalg.block_diag(a, b))
+
+    result = RewriteTester([a, b], [out], include=REWRITES)
+    rng = np.random.default_rng(0)
+    result.assert_eval(*(rng.normal(size=s).astype(a.dtype) for s in ((2, 3), (1, 1))))
+
+
+@pytest.mark.parametrize(
+    "b_shape, offset", [((2, 2), -1), ((2, 3), 0)], ids=["subdiagonal", "rectangular_b"]
+)
+def test_diag_of_kronecker_is_not_rewritten(b_shape, offset):
+    # Static shapes, so each case is refused by the guard it is named after
+    a = pt.matrix("a", shape=(2, 2))
+    b = pt.matrix("b", shape=b_shape)
+    out = pt.diagonal(pt.linalg.kron(a, b), offset=offset)
+
+    result = RewriteTester([a, b], [out], include=REWRITES)
+    result.assert_graph(out)
+    rng = np.random.default_rng(0)
+    result.assert_eval(*(rng.normal(size=s).astype(a.dtype) for s in ((2, 2), b_shape)))
+
+
+def test_diag_of_kronecker_square_by_construction():
+    a = pt.matrix("a")
+    y = pt.matrix("y")
+    b = pt.dot(y, y.mT)
+    out = pt.diagonal(pt.linalg.kron(a, b))
+
+    result = RewriteTester([a, y], [out], include=REWRITES)
+    result.assert_graph(
+        (pt.diagonal(a)[:, None] * pt.diagonal(b)[None, :]).reshape((-1,))
+    )
+    rng = np.random.default_rng(0)
+    result.assert_eval(*(rng.normal(size=s).astype(a.dtype) for s in ((2, 3), (4, 2))))
+
+
+def test_diag_of_kronecker_other_axes_are_not_rewritten():
+    # A diagonal over a batch axis and a matrix axis; a has an unknown shape so a wrong
+    # rewrite isn't caught by static shapes
+    a = pt.matrix("a")
+    b = pt.matrix("b", shape=(3, 3))
+    out = pt.diagonal(pt.linalg.kron(a, b)[None], axis1=0, axis2=1)
+
+    result = RewriteTester([a, b], [out], include=REWRITES)
+    result.assert_graph(out)
+    rng = np.random.default_rng(0)
+    result.assert_eval(*(rng.normal(size=s).astype(a.dtype) for s in ((2, 2), (3, 3))))
+
+
+def test_diag_of_blockdiag_batched_blocks():
+    a = pt.tensor3("a", shape=(5, 2, 2))
+    b = pt.tensor3("b", shape=(1, 3, 3))
+    out = pt.diagonal(pt.linalg.block_diag(a, b), axis1=-2, axis2=-1)
+
+    result = RewriteTester([a, b], [out], include=REWRITES)
+    b_diagonal = pt.broadcast_to(pt.diagonal(b, axis1=-2, axis2=-1), (5, 3))
+    result.assert_graph(
+        pt.concatenate([pt.diagonal(a, axis1=-2, axis2=-1), b_diagonal], axis=-1)
+    )
+    rng = np.random.default_rng(0)
+    result.assert_eval(
+        *(rng.normal(size=s).astype(a.dtype) for s in ((5, 2, 2), (1, 3, 3)))
+    )
+
+
+def test_diag_of_blockdiag_unbatched_block_among_batched():
+    a = pt.tensor3("a", shape=(5, 2, 2))
+    b = pt.matrix("b", shape=(3, 3))
+    out = pt.diagonal(pt.linalg.block_diag(a, b), axis1=-2, axis2=-1)
+
+    result = RewriteTester([a, b], [out], include=REWRITES)
+    assert not any(
+        isinstance(getattr(node.op, "core_op", None), BlockDiagonal)
+        for node in result.rewr_fg.apply_nodes
+    )
+    rng = np.random.default_rng(0)
+    result.assert_eval(
+        *(rng.normal(size=s).astype(a.dtype) for s in ((5, 2, 2), (3, 3)))
+    )
+
+
 def test_det_of_blockdiag_():
     n_matrices = 100
     matrix_size = (5, 5)
@@ -172,7 +317,8 @@ def test_slogdet_of_blockdiag():
 
 
 def test_diag_of_kronecker():
-    a, b = pt.dmatrices("a", "b")
+    a = pt.dmatrix("a")
+    b = pt.tensor("b", shape=(20, 20), dtype="float64")  # must be provably square
     kron_prod = pt.linalg.kron(a, b)
     diag_kron_prod = pt.diag(kron_prod)
     f_rewritten = function([a, b], diag_kron_prod, mode="FAST_RUN")
@@ -230,7 +376,8 @@ def test_det_of_kronecker():
 def test_reduction_of_structured_matrix_through_expand_dims(
     build, structural_op, reduce_fn
 ):
-    a, b = pt.dmatrices("a", "b")
+    a = pt.tensor("a", shape=(3, 3), dtype="float64")
+    b = pt.tensor("b", shape=(2, 2), dtype="float64")
     out = reduce_fn(pt.expand_dims(build(a, b), 0))
 
     # Excluding the eager unbatch rewrite keeps the expand_dims in place, so the

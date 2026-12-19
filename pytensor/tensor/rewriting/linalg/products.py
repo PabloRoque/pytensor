@@ -23,8 +23,10 @@ from pytensor.tensor.basic import (
     atleast_Nd,
     concatenate,
     diag,
+    diagonal,
 )
 from pytensor.tensor.blockwise import Blockwise
+from pytensor.tensor.extra_ops import broadcast_to
 from pytensor.tensor.linalg.constructors import BlockDiagonal
 from pytensor.tensor.linalg.decomposition.eigen import eigh
 from pytensor.tensor.linalg.products import Expm, KroneckerProduct, Sqrtm
@@ -77,6 +79,8 @@ def diag_of_blockdiag(fgraph, node):
 
     diag(block_diag(a,b,c,....)) = concat(diag(a), diag(b), diag(c),...)
 
+    This holds for the main diagonal of square blocks, known from static shapes or the shape graph.
+
     Parameters
     ----------
     fgraph: FunctionGraph
@@ -89,15 +93,37 @@ def diag_of_blockdiag(fgraph, node):
     list of Variable, optional
         List of optimized variables, or None if no optimization was performed
     """
+    [x] = node.inputs
+    op = node.op
+    if op.offset != 0 or (op.axis1, op.axis2) != (x.type.ndim - 2, x.type.ndim - 1):
+        return None
     # Check for inner block_diag operation
-    core, transposed = strip_left_expand_dims_and_transpose(node.inputs[0])
+    core, transposed = strip_left_expand_dims_and_transpose(x)
     if transposed:
         return None
     match core.owner_op_and_inputs:
         case (Blockwise(BlockDiagonal()), *submatrices):
-            submatrices_diag = [diag(m) for m in submatrices]
-            new_out = concatenate(submatrices_diag, axis=-1)
-            return [atleast_Nd(new_out, n=node.outputs[0].type.ndim)]
+            pass
+        case _:
+            return None
+
+    # Square blocks only: from static shapes, or from the shape graph (e.g. x @ x.T)
+    shape_feature = getattr(fgraph, "shape_feature", None)
+    for m in submatrices:
+        rows, cols = m.type.shape[-2:]
+        if rows is None or rows != cols:
+            if shape_feature is None or not shape_feature.same_shape(m, m, -2, -1):
+                return None
+
+    # Blocks may have fewer batch dimensions than the result, or broadcast against each other's;
+    # concatenate does neither, so each block's diagonal is broadcast to the result's batch shape
+    batch_shape = tuple(core.shape)[:-2]
+    submatrices_diag = [
+        broadcast_to(d, (*batch_shape, d.shape[-1]))
+        for d in (diagonal(m, axis1=-2, axis2=-1) for m in submatrices)
+    ]
+    new_out = concatenate(submatrices_diag, axis=-1)
+    return [atleast_Nd(new_out, n=node.outputs[0].type.ndim)]
 
 
 @register_canonicalize
@@ -141,6 +167,8 @@ def diag_of_kronecker(fgraph, node):
 
     diag(kron(a,b)) -> outer(diag(a), diag(b))
 
+    This holds for the main diagonal when ``b`` is square, known from static shapes or the shape graph.
+
     Parameters
     ----------
     fgraph: FunctionGraph
@@ -153,15 +181,30 @@ def diag_of_kronecker(fgraph, node):
     list of Variable, optional
         List of optimized variables, or None if no optimization was performed
     """
+    [x] = node.inputs
+    op = node.op
+    if op.offset != 0 or (op.axis1, op.axis2) != (x.type.ndim - 2, x.type.ndim - 1):
+        return None
     # Check for inner kron operation
-    core, transposed = strip_left_expand_dims_and_transpose(node.inputs[0])
+    core, transposed = strip_left_expand_dims_and_transpose(x)
     if transposed:
         return None
     match core.owner_op_and_inputs:
         case (KroneckerProduct(), a, b):
-            diag_a, diag_b = diag(a), diag(b)
-            outer_prod_as_vector = outer(diag_a, diag_b).flatten()
-            return [atleast_Nd(outer_prod_as_vector, n=node.outputs[0].type.ndim)]
+            pass
+        case _:
+            return None
+
+    # Square b only: from static shapes, or from the shape graph (e.g. x @ x.T)
+    rows, cols = b.type.shape[-2:]
+    if rows is None or rows != cols:
+        shape_feature = getattr(fgraph, "shape_feature", None)
+        if shape_feature is None or not shape_feature.same_shape(b, b, -2, -1):
+            return None
+
+    diag_a, diag_b = diag(a), diag(b)
+    outer_prod_as_vector = outer(diag_a, diag_b).flatten()
+    return [atleast_Nd(outer_prod_as_vector, n=node.outputs[0].type.ndim)]
 
 
 @register_canonicalize
