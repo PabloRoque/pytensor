@@ -24,6 +24,7 @@ from pytensor.tensor.basic import (
     concatenate,
     diag,
     diagonal,
+    zeros,
 )
 from pytensor.tensor.blockwise import Blockwise
 from pytensor.tensor.extra_ops import broadcast_to
@@ -79,7 +80,11 @@ def diag_of_blockdiag(fgraph, node):
 
     diag(block_diag(a,b,c,....)) = concat(diag(a), diag(b), diag(c),...)
 
-    This holds for the main diagonal of square blocks, known from static shapes or the shape graph.
+    This holds for the main diagonal of square blocks, known from static shapes or the shape graph. With static block shapes, any diagonal of
+    any blocks is assembled the same way: block ``i``, starting at row ``R`` and column ``C``,
+    holds the diagonal's entries ``(t, t + k)`` for ``t`` in
+    ``[max(R, C - k), min(R + rows, C + cols - k))``. They lie on the main diagonal of a slice of
+    the block, and zeros fill the gaps between blocks.
 
     Parameters
     ----------
@@ -95,7 +100,7 @@ def diag_of_blockdiag(fgraph, node):
     """
     [x] = node.inputs
     op = node.op
-    if op.offset != 0 or (op.axis1, op.axis2) != (x.type.ndim - 2, x.type.ndim - 1):
+    if (op.axis1, op.axis2) != (x.type.ndim - 2, x.type.ndim - 1):
         return None
     # Check for inner block_diag operation
     core, transposed = strip_left_expand_dims_and_transpose(x)
@@ -107,22 +112,52 @@ def diag_of_blockdiag(fgraph, node):
         case _:
             return None
 
-    # Square blocks only: from static shapes, or from the shape graph (e.g. x @ x.T)
+    # Main diagonal of square blocks (known from static shapes or the shape graph, e.g. x @ x.T):
+    # concatenate the blocks' diagonals
     shape_feature = getattr(fgraph, "shape_feature", None)
+    square = True
     for m in submatrices:
         rows, cols = m.type.shape[-2:]
         if rows is None or rows != cols:
             if shape_feature is None or not shape_feature.same_shape(m, m, -2, -1):
-                return None
+                square = False
+                break
 
     # Blocks may have fewer batch dimensions than the result, or broadcast against each other's;
-    # concatenate does neither, so each block's diagonal is broadcast to the result's batch shape
+    # concatenate does neither, so each block's piece is broadcast to the result's batch shape
     batch_shape = tuple(core.shape)[:-2]
-    submatrices_diag = [
-        broadcast_to(d, (*batch_shape, d.shape[-1]))
-        for d in (diagonal(m, axis1=-2, axis2=-1) for m in submatrices)
-    ]
-    new_out = concatenate(submatrices_diag, axis=-1)
+    offset = op.offset
+    if offset == 0 and square:
+        submatrices_diag = [
+            broadcast_to(d, (*batch_shape, d.shape[-1]))
+            for d in (diagonal(m, axis1=-2, axis2=-1) for m in submatrices)
+        ]
+        new_out = concatenate(submatrices_diag, axis=-1)
+        return [atleast_Nd(new_out, n=node.outputs[0].type.ndim)]
+
+    # Any other diagonal is assembled from slices of the blocks, which needs static block shapes
+    block_shapes = [m.type.shape[-2:] for m in submatrices]
+    if any(size is None for shape in block_shapes for size in shape):
+        return None
+
+    pieces = []
+    end = first = max(0, -offset)
+    row0 = col0 = 0
+    for m, (rows, cols) in zip(submatrices, block_shapes):
+        lo = max(row0, col0 - offset)
+        n = max(min(row0 + rows, col0 + cols - offset) - lo, 0)
+        if n:
+            if lo > end:
+                pieces.append(zeros((*batch_shape, lo - end), dtype=core.dtype))
+            i, j = lo - row0, lo + offset - col0
+            piece = diagonal(m[..., i : i + n, j : j + n], axis1=-2, axis2=-1)
+            pieces.append(broadcast_to(piece, (*batch_shape, n)))
+            end = lo + n
+        row0, col0 = row0 + rows, col0 + cols
+    last = max(min(row0, col0 - offset), first)
+    if last > end or not pieces:
+        pieces.append(zeros((*batch_shape, last - end), dtype=core.dtype))
+    new_out = concatenate(pieces, axis=-1)
     return [atleast_Nd(new_out, n=node.outputs[0].type.ndim)]
 
 

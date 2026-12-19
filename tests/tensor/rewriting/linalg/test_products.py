@@ -120,10 +120,10 @@ REWRITES = ("ShapeOpt", "canonicalize")
     ],
 )
 def test_diag_of_blockdiag_off_diagonal_is_not_rewritten(build):
-    # Static square blocks, so only the offset or the axes keep the rewrite from applying
-    a = pt.matrix("a", shape=(2, 2))
-    b = pt.matrix("b", shape=(3, 3))
-    out = build(pt.linalg.block_diag(a, b))
+    # Off the main diagonal, the pieces need static block shapes
+    a = pt.matrix("a")
+    b = pt.matrix("b")
+    out = build(pt.linalg.block_diag(pt.dot(a, a.mT), pt.dot(b, b.mT)))
 
     result = RewriteTester([a, b], [out], include=REWRITES)
     result.assert_graph(out)
@@ -169,13 +169,16 @@ def test_diag_of_blockdiag_blocks_square_by_construction():
 
 
 def test_diag_of_blockdiag_rectangular_static_blocks():
-    # The wrong result would have the right length, so static shapes alone don't catch it.
-    # Only values are checked: a correct rewrite of this graph would also be valid.
+    # The diagonal leaves a after two entries and misses b, so the result ends with a zero
     a = pt.matrix("a", shape=(2, 3))
     b = pt.matrix("b", shape=(1, 1))
     out = pt.diagonal(pt.linalg.block_diag(a, b))
 
     result = RewriteTester([a, b], [out], include=REWRITES)
+    assert not any(
+        isinstance(getattr(node.op, "core_op", None), BlockDiagonal)
+        for node in result.rewr_fg.apply_nodes
+    )
     rng = np.random.default_rng(0)
     result.assert_eval(*(rng.normal(size=s).astype(a.dtype) for s in ((2, 3), (1, 1))))
 
@@ -251,6 +254,76 @@ def test_diag_of_blockdiag_unbatched_block_among_batched():
     rng = np.random.default_rng(0)
     result.assert_eval(
         *(rng.normal(size=s).astype(a.dtype) for s in ((5, 2, 2), (3, 3)))
+    )
+
+
+def test_diag_of_blockdiag_off_diagonal_of_static_blocks():
+    a = pt.matrix("a", shape=(2, 2))
+    b = pt.matrix("b", shape=(3, 3))
+    out = pt.diagonal(pt.linalg.block_diag(a, b), offset=-1)
+
+    result = RewriteTester([a, b], [out], include=REWRITES)
+    # a's subdiagonal, a zero where the diagonal crosses into b, then b's subdiagonal
+    result.assert_graph(
+        pt.concatenate(
+            [
+                a[1:, :1].dimshuffle("x"),
+                pt.constant(np.zeros(1, dtype=a.dtype)),
+                pt.diagonal(b[1:, :2]),
+            ]
+        )
+    )
+    rng = np.random.default_rng(0)
+    result.assert_eval(*(rng.normal(size=s).astype(a.dtype) for s in ((2, 2), (3, 3))))
+
+
+@pytest.mark.parametrize("transposed", [False, True])
+@pytest.mark.parametrize(
+    "shapes",
+    [[(2, 2), (3, 3)], [(2, 3), (3, 2)], [(1, 4), (0, 2), (3, 1)], [(2, 0), (1, 1)]],
+    ids=["square", "rectangular", "empty_rows", "empty_cols"],
+)
+def test_diag_of_blockdiag_static_blocks(shapes, transposed):
+    blocks = [pt.matrix(f"m{i}", shape=shape) for i, shape in enumerate(shapes)]
+    full = pt.linalg.block_diag(*blocks)
+    if transposed:
+        full = full.mT
+    offsets = range(-5, 6)
+    outs = [pt.diagonal(full, offset=offset) for offset in offsets]
+
+    result = RewriteTester(blocks, outs, include=REWRITES)
+    assert not any(
+        isinstance(getattr(node.op, "core_op", None), BlockDiagonal)
+        for node in result.rewr_fg.apply_nodes
+    )
+    rng = np.random.default_rng(0)
+    values = [rng.normal(size=shape).astype(config.floatX) for shape in shapes]
+    full_value = scipy.linalg.block_diag(*values)
+    if transposed:
+        full_value = full_value.T
+    rewritten = function(
+        result.rewr_fg.inputs,
+        result.rewr_fg.outputs,
+        mode="FAST_COMPILE",
+        on_unused_input="ignore",  # an empty block holds no diagonal entries
+    )(*values)
+    for offset, value in zip(offsets, rewritten):
+        assert_allclose(value, np.diagonal(full_value, offset=offset))
+
+
+def test_diag_of_blockdiag_off_diagonal_of_batched_blocks():
+    a = pt.tensor3("a", shape=(5, 2, 3))
+    b = pt.matrix("b", shape=(3, 3))
+    out = pt.diagonal(pt.linalg.block_diag(a, b), offset=-1, axis1=-2, axis2=-1)
+
+    result = RewriteTester([a, b], [out], include=REWRITES)
+    assert not any(
+        isinstance(getattr(node.op, "core_op", None), BlockDiagonal)
+        for node in result.rewr_fg.apply_nodes
+    )
+    rng = np.random.default_rng(0)
+    result.assert_eval(
+        *(rng.normal(size=s).astype(a.dtype) for s in ((5, 2, 3), (3, 3)))
     )
 
 

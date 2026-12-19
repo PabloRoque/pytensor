@@ -44,3 +44,17 @@ def test_jax_block_diag_blockwise():
             np.random.normal(size=(5, 3, 3)).astype(config.floatX),
         ],
     )
+
+
+@pytest.mark.parametrize(
+    "shapes",
+    [[(2, 2), (3, 3)], [(2, 3), (1, 1), (3, 2)], [(4, 2, 2), (3, 3)]],
+    ids=["square", "rectangular", "batched"],
+)
+def test_jax_diagonal_of_block_diag(shapes):
+    blocks = [pt.tensor(f"m{i}", shape=s) for i, s in enumerate(shapes)]
+    full = block_diag(*blocks)
+    outs = [pt.diagonal(full, offset=k, axis1=-2, axis2=-1) for k in (-2, 0, 1)]
+    rng = np.random.default_rng(0)
+    values = [rng.normal(size=s).astype(config.floatX) for s in shapes]
+    compare_jax_and_py(blocks, outs, values)
