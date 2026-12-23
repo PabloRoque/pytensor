@@ -6,11 +6,14 @@ from pytensor import function, scan
 from pytensor.compile.mode import Mode, get_default_mode
 from pytensor.configdefaults import config
 from pytensor.graph.fg import FunctionGraph
+from pytensor.graph.replace import clone_replace
 from pytensor.graph.rewriting.basic import in2out
 from pytensor.graph.rewriting.utils import rewrite_graph
+from pytensor.graph.traversal import ancestors
 from pytensor.scan.op import Scan
 from pytensor.scan.rewriting import (
     scan_inline_invariant_constants,
+    scan_inner_static_shapes,
     scan_push_out_non_seq,
     scan_remove_unused,
 )
@@ -718,3 +721,70 @@ def test_inline_invariant_alloc():
     result.assert_graph(expected)
     test_value = np.array([0.0, 1.0, 2.0], dtype=h0.dtype)
     result.assert_eval(test_value)
+
+
+def test_scan_inner_static_shapes():
+    def step(seq_t, state, non_seq):
+        return (state + seq_t.sum()) * non_seq[: state.shape[0]]
+
+    def build(seq, state0, non_seq):
+        return scan(
+            step,
+            sequences=[seq],
+            outputs_info=[state0],
+            non_sequences=[non_seq],
+            return_updates=False,
+        )
+
+    seq, state0, non_seq = matrix("seq"), vector("state0"), vector("non_seq")
+    out = build(seq, state0, non_seq)
+    static_inputs = [
+        matrix("seq", shape=(5, 4)),
+        vector("state0", shape=(3,)),
+        vector("non_seq", shape=(6,)),
+    ]
+    static_out = clone_replace(
+        out, dict(zip([seq, state0, non_seq], static_inputs)), rebuild_strict=False
+    )
+    [scan_node] = [
+        var.owner for var in ancestors([static_out]) if isinstance(var.owner_op, Scan)
+    ]
+    assert [inp.type.shape for inp in scan_node.op.inner_inputs] == [
+        (None,),
+        (None,),
+        (None,),
+    ]
+
+    fgraph = FunctionGraph(static_inputs, [static_out], clone=False)
+    in2out(scan_inner_static_shapes).rewrite(fgraph)
+    [new_scan_node] = [node for node in fgraph.apply_nodes if isinstance(node.op, Scan)]
+    assert [inp.type.shape for inp in new_scan_node.op.inner_inputs] == [
+        (4,),
+        (3,),
+        (6,),
+    ]
+    assert [out.type.shape for out in new_scan_node.op.inner_outputs] == [(3,)]
+
+    rng = np.random.default_rng(0)
+    test_values = [rng.normal(size=inp.type.shape) for inp in static_inputs]
+    np.testing.assert_allclose(
+        function(static_inputs, fgraph.outputs[0])(*test_values),
+        function([seq, state0, non_seq], out)(*test_values),
+    )
+
+    # A state whose next value has no static shape keeps its inner type
+    masked_out = scan(
+        lambda state: state[state > -np.inf],
+        outputs_info=[state0],
+        n_steps=2,
+        return_updates=False,
+    )
+    masked_out = clone_replace(
+        masked_out, {state0: static_inputs[1]}, rebuild_strict=False
+    )
+    masked_fgraph = FunctionGraph([static_inputs[1]], [masked_out], clone=False)
+    in2out(scan_inner_static_shapes).rewrite(masked_fgraph)
+    [masked_node] = [
+        node for node in masked_fgraph.apply_nodes if isinstance(node.op, Scan)
+    ]
+    assert masked_node.op.inner_inputs[0].type.shape == (None,)

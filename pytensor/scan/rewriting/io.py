@@ -9,16 +9,21 @@ shrink the Scan signature without changing what it computes:
   that are passed in more than once.
 * :func:`scan_remove_unused` — drop inner-/outer-side state slots,
   sequences, and non-sequences that nobody downstream reads.
+
+:func:`scan_inner_static_shapes` keeps the signature and gives the inner
+inputs the static shapes of the outer inputs.
 """
 
 from typing import NamedTuple
 
 from pytensor.graph.basic import Constant
+from pytensor.graph.replace import clone_replace
 from pytensor.graph.rewriting.basic import node_rewriter
 from pytensor.graph.traversal import explicit_graph_inputs
 from pytensor.scan.op import Scan
 from pytensor.scan.rewriting.utils import _rebuild_scan_with_new_signature
 from pytensor.tensor.basic import Alloc, alloc
+from pytensor.tensor.type import TensorType
 from pytensor.tensor.variable import TensorConstant
 
 
@@ -304,3 +309,122 @@ def scan_remove_unused(fgraph, node):
         drop_untraced_sit_sot=drops_by_cat["untraced_sit_sot"],
         drop_non_seqs=drop_non_seqs,
     )
+
+
+@node_rewriter([Scan])
+def scan_inner_static_shapes(fgraph, node):
+    """Give the inner inputs of a Scan the static shapes of its outer inputs.
+
+    The types of the inner inputs are set when the Scan is built. Outer inputs
+    that get a more specific static shape later, for instance after a
+    ``clone_replace`` of the outer graph, leave the inner graph with unknown
+    shapes. This rebuilds the inner graph from inner inputs that carry the
+    static shapes of the outer inputs, so shape inference and constant folding
+    can use them inside the Scan.
+
+    A sequence or traced state at each step is one entry of its outer buffer,
+    so it takes the static shape of the buffer without the leading dimension.
+    Untraced states and non-sequences take the static shape of the outer input.
+    A state keeps its inner type when the rebuilt inner graph does not infer
+    the same static shape for the next value of the state.
+    """
+    op = node.op
+    info = op.info
+    outer_inputs = node.inputs
+
+    def repeat(outer_vars, taps):
+        return [
+            outer.type.shape[1:]
+            for outer, in_slice in zip(outer_vars, taps, strict=True)
+            for _ in in_slice
+        ]
+
+    outer_static_shapes = [
+        *(seq.type.shape[1:] for seq in op.outer_seqs(outer_inputs)),
+        *repeat(op.outer_mitmot(outer_inputs), info.mit_mot_in_slices),
+        *repeat(op.outer_mitsot(outer_inputs), info.mit_sot_in_slices),
+        *(state.type.shape[1:] for state in op.outer_sitsot(outer_inputs)),
+        *(
+            getattr(var.type, "shape", None)
+            for var in (
+                *op.outer_untraced_sit_sot(outer_inputs),
+                *op.outer_non_seqs(outer_inputs),
+            )
+        ),
+    ]
+
+    inner = op.fgraph.unfreeze()
+    inner_types = [inp.type for inp in inner.inputs]
+    new_types = []
+    for inner_type, outer_shape in zip(inner_types, outer_static_shapes, strict=True):
+        if isinstance(inner_type, TensorType) and outer_shape is not None:
+            inner_type = inner_type.clone(
+                shape=tuple(
+                    outer_dim if inner_dim is None else inner_dim
+                    for inner_dim, outer_dim in zip(
+                        inner_type.shape, outer_shape, strict=True
+                    )
+                )
+            )
+        new_types.append(inner_type)
+    if new_types == inner_types:
+        return False
+
+    # Inner inputs and outputs of each state. Only mit-mots have a number of
+    # outputs different from one, and they come first in both lists.
+    mappings = op.get_oinp_iinp_iout_oout_mappings()
+    n_states = info.n_mit_mot + info.n_mit_sot + info.n_sit_sot
+    states = [
+        (
+            mappings["inner_inp_from_outer_out"][idx],
+            mappings["inner_out_from_outer_out"][idx],
+        )
+        for idx in (
+            *range(n_states),
+            *range(
+                n_states + info.n_nit_sot,
+                n_states + info.n_nit_sot + info.n_untraced_sit_sot,
+            ),
+        )
+    ]
+
+    while True:
+        new_inputs = [
+            new_type(name=inp.name)
+            for new_type, inp in zip(new_types, inner.inputs, strict=True)
+        ]
+        new_outputs = clone_replace(
+            inner.outputs,
+            replace=dict(zip(inner.inputs, new_inputs, strict=True)),
+            rebuild_strict=False,
+        )
+        not_inferred = [
+            in_idx
+            for in_idxs, out_idxs in states
+            for in_idx in in_idxs
+            if new_types[in_idx] != inner_types[in_idx]
+            and not all(
+                new_types[in_idx].is_super(new_outputs[out_idx].type)
+                for out_idx in out_idxs
+            )
+        ]
+        if not not_inferred:
+            break
+        for in_idx in not_inferred:
+            new_types[in_idx] = inner_types[in_idx]
+        if new_types == inner_types:
+            return False
+
+    new_op = Scan(
+        new_inputs,
+        new_outputs,
+        info,
+        mode=op.mode,
+        profile=op.profile,
+        truncate_gradient=op.truncate_gradient,
+        name=op.name,
+        allow_gc=op.allow_gc,
+        strict=op.strict,
+    )
+    new_outs = new_op(*outer_inputs, return_list=True)
+    return {**dict(zip(node.outputs, new_outs, strict=True)), "remove": [node]}

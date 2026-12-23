@@ -12,6 +12,7 @@ from pytensor.scan.rewriting.db import (
 from pytensor.scan.rewriting.inplace import ScanInplaceOptimizer
 from pytensor.scan.rewriting.io import (
     scan_inline_invariant_constants,
+    scan_inner_static_shapes,
     scan_merge_duplicate_inputs,
     scan_remove_unused,
 )

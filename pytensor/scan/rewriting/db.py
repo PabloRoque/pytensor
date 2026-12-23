@@ -20,6 +20,7 @@ from pytensor.scan.rewriting.inner_graph import rewrite_scan_inner_graph
 from pytensor.scan.rewriting.inplace import ScanInplaceOptimizer
 from pytensor.scan.rewriting.io import (
     scan_inline_invariant_constants,
+    scan_inner_static_shapes,
     scan_merge_duplicate_inputs,
     scan_remove_unused,
 )
@@ -117,6 +118,15 @@ optdb.register(
 
 scan_eqopt1.register("all_pushout_opt", scan_seqopt1, "fast_run", "scan")
 
+
+# Before the other rewrites, so they see the static shapes in the inner graph
+scan_seqopt1.register(
+    "scan_inner_static_shapes",
+    dfs_rewriter(scan_inner_static_shapes, ignore_newtrees=True),
+    "fast_run",
+    "scan",
+    position=0.5,
+)
 
 scan_seqopt1.register(
     "scan_input_and_output_cleanup0",
