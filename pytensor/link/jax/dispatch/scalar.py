@@ -14,8 +14,11 @@ from pytensor.scalar.basic import (
     Composite,
     Identity,
     IntDiv,
+    Maximum,
+    Minimum,
     Mod,
     Mul,
+    Neg,
     ScalarOp,
     Second,
     Sub,
@@ -149,6 +152,14 @@ def jax_funcify_scalar_Sub(op):
     return elemwise
 
 
+@jax_funcify_scalar_op_via_py_operators.register(Neg)
+def jax_funcify_scalar_Neg(op):
+    def elemwise(x):
+        return -x
+
+    return elemwise
+
+
 @jax_funcify_scalar_op_via_py_operators.register(IntDiv)
 def jax_funcify_scalar_IntDiv(op):
     def elemwise(x, y):
@@ -161,6 +172,20 @@ def jax_funcify_scalar_IntDiv(op):
 def jax_funcify_scalar_Mod(op):
     def elemwise(x, y):
         return x % y
+
+    return elemwise
+
+
+@jax_funcify_scalar_op_via_py_operators.register(Maximum)
+@jax_funcify_scalar_op_via_py_operators.register(Minimum)
+def jax_funcify_scalar_Minimum_Maximum(op):
+    jax_op = jnp.minimum if isinstance(op, Minimum) else jnp.maximum
+
+    def elemwise(x, y):
+        # Evaluated eagerly when x and y are concrete, so that a minimum or maximum of shapes
+        # stays concrete under tracing; traced values are staged as usual
+        with jax.ensure_compile_time_eval():
+            return jax_op(x, y)
 
     return elemwise
 

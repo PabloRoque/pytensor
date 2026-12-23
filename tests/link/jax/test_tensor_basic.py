@@ -10,6 +10,7 @@ jax = pytest.importorskip("jax")
 from jax.errors import ConcretizationTypeError
 
 import pytensor
+import pytensor.tensor as pt
 import pytensor.tensor.basic as ptb
 from pytensor.compile.mode import Mode
 from pytensor.configdefaults import config
@@ -97,6 +98,41 @@ def test_arange_shape_bound_over_int8():
     x = vector("x")
     out = ptb.arange(x.shape[-1])
     compare_jax_and_py([x], [out], [np.zeros(200)], jax_mode="JAX")
+
+
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        lambda x, y: (x.shape[0] + y.shape[0],),
+        lambda x, y: (pt.minimum(x.shape[0], y.shape[0] - 1),),
+        lambda x, y: (1, pt.maximum(x.shape[0], y.shape[0]), x.shape[0] // 2),
+        lambda x, y: (y.shape[0], 0, -x.shape[0]),
+        lambda x, y: (y.shape[0] % 7, x.shape[0]),
+    ],
+    ids=["add", "minimum", "maximum_and_step", "negative_step", "empty"],
+)
+def test_arange_of_shape_arithmetic(bounds):
+    """Bounds computed from shapes are concrete under JAX tracing, like the shapes themselves."""
+    x, y = vector("x"), vector("y")
+    out = ptb.arange(*bounds(x, y))
+    compare_jax_and_py([x, y], [out], [np.zeros(3), np.zeros(200)], jax_mode="JAX")
+
+
+def test_arange_of_shape_arithmetic_with_data_rejected():
+    x, a = vector("x"), scalar("a", dtype="int64")
+    out = ptb.arange(pt.minimum(x.shape[0], a))
+
+    with pytest.raises(NotImplementedError):
+        compare_jax_and_py([x, a], [out], [np.zeros(3), 2], jax_mode="JAX")
+
+
+def test_diagonal_of_broadcast():
+    # The diagonal is rewritten into a gather over arange(minimum(rows, cols - offset))
+    v, x = vector("v"), matrix("x")
+    out = pt.diagonal(pt.broadcast_to(v[:, None], x.shape), offset=1)
+    compare_jax_and_py(
+        [v, x], [out], [np.arange(3.0), np.zeros((3, 4))], jax_mode="JAX"
+    )
 
 
 def test_jax_Join():
