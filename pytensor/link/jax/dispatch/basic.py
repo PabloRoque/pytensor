@@ -45,6 +45,38 @@ def jax_funcify(op, node=None, storage_map=None, **kwargs):
     raise NotImplementedError(f"No JAX conversion for the given `Op`: {op}")
 
 
+def _evaluates_eagerly(node) -> bool:
+    # Shape arithmetic: nodes with scalar outputs, and the shape vectors built from them.
+    # Larger outputs stay staged, so that constants aren't materialized while tracing.
+    from pytensor.tensor.basic import MakeVector
+
+    return isinstance(node.op, MakeVector) or all(
+        getattr(out.type, "ndim", None) == 0 for out in node.outputs
+    )
+
+
+def is_concrete_under_tracing(var, memo=None) -> bool:
+    """Whether ``var`` only depends on constants and shapes, through nodes that
+    `jax_funcify_FunctionGraph` evaluates eagerly, so that JAX knows its value while tracing."""
+    from pytensor.tensor.shape import Shape, Shape_i
+
+    if memo is None:
+        memo = {}
+    if var not in memo:
+        node = var.owner
+        if isinstance(var, Constant):
+            memo[var] = True
+        elif node is None:
+            memo[var] = False
+        elif isinstance(node.op, Shape | Shape_i):
+            memo[var] = True
+        else:
+            memo[var] = _evaluates_eagerly(node) and all(
+                is_concrete_under_tracing(inp, memo) for inp in node.inputs
+            )
+    return memo[var]
+
+
 @jax_funcify.register(AbstractFunctionGraph)
 def jax_funcify_FunctionGraph(
     fgraph,
@@ -52,9 +84,26 @@ def jax_funcify_FunctionGraph(
     fgraph_name="jax_funcified_fgraph",
     **kwargs,
 ):
+    # Shape arithmetic is evaluated eagerly, so that it stays concrete under tracing and can
+    # be used where JAX needs static values, such as arange and slice bounds
+    memo = {}
+
+    def convert(op, node=None, **kwargs):
+        fn = jax_funcify(op, node=node, **kwargs)
+        if node is None or not node.inputs:
+            return fn
+        if not all(is_concrete_under_tracing(out, memo) for out in node.outputs):
+            return fn
+
+        def eager(*args):
+            with jax.ensure_compile_time_eval():
+                return fn(*args)
+
+        return eager
+
     return fgraph_to_python(
         fgraph,
-        jax_funcify,
+        convert,
         type_conversion_fn=jax_typify,
         fgraph_name=fgraph_name,
         **kwargs,

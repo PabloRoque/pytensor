@@ -4,7 +4,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from pytensor.graph.basic import Constant
-from pytensor.link.jax.dispatch.basic import jax_funcify
+from pytensor.link.jax.dispatch.basic import is_concrete_under_tracing, jax_funcify
 from pytensor.tensor import get_vector_length
 from pytensor.tensor.basic import (
     Alloc,
@@ -21,8 +21,6 @@ from pytensor.tensor.basic import (
     get_scalar_constant_value,
 )
 from pytensor.tensor.exceptions import NotScalarConstantError
-from pytensor.tensor.shape import Shape, Shape_i
-from pytensor.tensor.subtensor import Subtensor
 
 
 ARANGE_CONCRETE_VALUE_ERROR = """JAX requires the arguments of `jax.numpy.arange` to be constants.
@@ -63,29 +61,21 @@ def jax_funcify_ARange(op, node, **kwargs):
     """Register a JAX implementation for `ARange`.
 
     `jax.numpy.arange` requires concrete values for its arguments. Here we check
-    that the arguments are constant, and raise otherwise.
-
-    TODO: Handle other situations in which values are concrete (shape of an array).
+    that the arguments only depend on constants and shapes, which the graph evaluates
+    eagerly under tracing, and raise otherwise.
 
     """
-    arange_args = node.inputs
     constant_args = []
-    for arg in arange_args:
-        # Under JAX tracing an array's shape is concrete, so any element of it is a
-        # valid ``arange`` bound
-        match arg.owner_op_and_inputs:
-            case (Shape_i(), *_):
-                constant_args.append(None)
-            case (Subtensor(), shape_var, *_) if isinstance(shape_var.owner_op, Shape):
-                constant_args.append(None)
-            case _ if isinstance(arg, Constant):
-                # Cast to the Op's dtype: PyTensor types integer literals (e.g. 0/1 arange
-                # start/step) as int8, and jnp.arange bounds-checks stop against the argument dtype,
-                # overflowing for stop > 127.
-                constant_args.append(np.asarray(arg.value, op.dtype))
-            case _:
-                # TODO: This might be failing without need (e.g., if arg = shape(x)[-1] + 1)!
-                raise NotImplementedError(ARANGE_CONCRETE_VALUE_ERROR)
+    for arg in node.inputs:
+        if isinstance(arg, Constant):
+            # Cast to the Op's dtype: PyTensor types integer literals (e.g. 0/1 arange
+            # start/step) as int8, and jnp.arange bounds-checks stop against the argument dtype,
+            # overflowing for stop > 127.
+            constant_args.append(np.asarray(arg.value, op.dtype))
+        elif is_concrete_under_tracing(arg):
+            constant_args.append(None)
+        else:
+            raise NotImplementedError(ARANGE_CONCRETE_VALUE_ERROR)
 
     constant_start, constant_stop, constant_step = constant_args
 
@@ -93,7 +83,10 @@ def jax_funcify_ARange(op, node, **kwargs):
         start = start if constant_start is None else constant_start
         stop = stop if constant_stop is None else constant_stop
         step = step if constant_step is None else constant_step
-        return jnp.arange(start, stop, step, dtype=op.dtype)
+        # Concrete bounds can arrive as 0-d arrays, which jnp.arange would trace through
+        return jnp.arange(
+            *(np.asarray(b).item() for b in (start, stop, step)), dtype=op.dtype
+        )
 
     return arange
 
