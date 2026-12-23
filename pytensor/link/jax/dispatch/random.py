@@ -11,8 +11,7 @@ from numpy.random.bit_generator import (  # type: ignore[attr-defined]
 import pytensor.tensor.random.basic as ptr
 from pytensor.graph import Constant
 from pytensor.link.jax.dispatch.basic import jax_funcify, jax_typify
-from pytensor.link.jax.dispatch.shape import JAXShapeTuple
-from pytensor.tensor.shape import Shape, Shape_i
+from pytensor.link.jax.dispatch.shape import is_concrete_under_tracing
 from pytensor.tensor.type_other import NoneTypeT
 
 
@@ -48,10 +47,7 @@ def assert_size_argument_jax_compatible(node):
 
     """
     size = node.inputs[1]
-    size_node = size.owner
-    if (size_node is not None) and (
-        not isinstance(size_node.op, Shape | Shape_i | JAXShapeTuple)
-    ):
+    if size.owner is not None and not is_concrete_under_tracing(size):
         raise NotImplementedError(SIZE_NOT_COMPATIBLE)
 
 

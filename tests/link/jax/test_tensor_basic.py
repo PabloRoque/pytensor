@@ -10,9 +10,11 @@ jax = pytest.importorskip("jax")
 from jax.errors import ConcretizationTypeError
 
 import pytensor
+import pytensor.tensor as pt
 import pytensor.tensor.basic as ptb
 from pytensor.compile.mode import Mode
 from pytensor.configdefaults import config
+from pytensor.link.jax.dispatch.shape import JAXShapeGraph
 from pytensor.link.jax.linker import JAXLinker
 from pytensor.tensor.type import matrix, scalar, vector
 from tests.link.jax.test_basic import compare_jax_and_py
@@ -76,6 +78,39 @@ def test_arange_of_shape_minimum_compile():
     out = ptb.arange(1, x.shape[-1], 2)
     minimum_jax_mode = Mode(linker=JAXLinker(), optimizer=None)
     compare_jax_and_py([x], [out], [np.zeros((5,))], jax_mode=minimum_jax_mode)
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda x, m: ptb.arange(x.shape[0] + 1) + m.shape[0],
+        lambda x, m: ptb.arange(pt.minimum(m.shape[0], m.shape[1]) // 2, x.shape[0]),
+        lambda x, m: ptb.zeros(m.shape * 2) + x.shape[0],
+        lambda x, m: ptb.tri(x.shape[0] + 1, m.shape[1] * 2, 1),
+        lambda x, m: x[pt.maximum(m.shape[0] - 2, 0) : x.shape[0] // 2],
+        lambda x, m: ptb.tile(m, (2, 2)).reshape(m.shape * 2) + x.shape[0],
+    ],
+)
+def test_shape_arithmetic(build):
+    """What is computed from shapes is concrete, like the shapes themselves."""
+    x = vector("x")
+    m = matrix("m")
+    out = build(x, m)
+    test_values = [
+        np.arange(6, dtype=config.floatX),
+        np.arange(12, dtype=config.floatX).reshape(3, 4),
+    ]
+    compare_jax_and_py([x, m], [out], test_values, jax_mode="JAX")
+
+
+def test_shape_arithmetic_wraps_only_small_values():
+    x = vector("x")
+    out = ptb.zeros(x.shape[0] * 2)
+    fn = pytensor.function([x], out, mode="JAX")
+    [wrapped, alloc] = fn.maker.fgraph.toposort()
+    assert isinstance(wrapped.op, JAXShapeGraph)
+    assert wrapped.outputs[0].type.ndim == 0
+    assert isinstance(alloc.op, ptb.Alloc)
 
 
 def test_arange_nonconcrete():
@@ -196,16 +231,27 @@ class TestJaxSplit:
         ):
             fn(np.zeros((6, 4), dtype=pytensor.config.floatX))
 
+    def test_jax_split_shape_arithmetic(self):
+        a = matrix("a", shape=(6, None))
+        half = a.shape[1] // 2
+        a_splits = ptb.split(
+            a, splits_size=ptb.stack([half, a.shape[1] - half]), n_splits=2, axis=1
+        )
+        compare_jax_and_py(
+            [a], a_splits, [np.zeros((6, 5), dtype=config.floatX)], jax_mode="JAX"
+        )
+
     def test_jax_split_not_supported(self):
         a = matrix("a", shape=(6, None))
+        n = scalar("n", dtype=int)
 
-        a_splits = ptb.split(a, splits_size=[2, a.shape[1] - 2], n_splits=2, axis=1)
+        a_splits = ptb.split(a, splits_size=[n, a.shape[1] - n], n_splits=2, axis=1)
         with pytest.warns(
             UserWarning, match="Split node does not have constant split positions."
         ):
-            fn = pytensor.function([a], a_splits, mode="JAX")
+            fn = pytensor.function([a, n], a_splits, mode="JAX")
         with pytest.raises(ConcretizationTypeError):
-            fn(np.zeros((6, 4), dtype=pytensor.config.floatX))
+            fn(np.zeros((6, 4), dtype=pytensor.config.floatX), 2)
 
 
 def test_jax_eye():

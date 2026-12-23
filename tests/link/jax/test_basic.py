@@ -226,11 +226,6 @@ class TestLazyIfElse(IfElseCompatibilityTests):
         )
 
     @pytest.mark.parametrize("shape_kind", ["scalar", "vector", "tuple"])
-    @pytest.mark.xfail(
-        reason="Shape arguments lose static information across inner-graph boundaries",
-        raises=(TypeError, AttributeError),
-        strict=True,
-    )
     def test_shared_shape_input(self, shape_kind):
         c = pt.iscalar("c")
         x, y = pt.vectors("x", "y")
@@ -281,3 +276,14 @@ def test_OpFromGraph():
     zv = np.ones((2, 2), dtype=config.floatX) * 5
 
     compare_jax_and_py([x, y, z], [out], [xv, yv, zv])
+
+
+def test_OpFromGraph_input_computed_from_shape():
+    v = vector("v")
+    n = pt.scalar("n", dtype="int64")
+    ofg = OpFromGraph([v, n], [v[:n].sum() + pt.arange(n)], inline=False)
+
+    x = vector("x")
+    out = ofg(x, x.shape[0] - 1)
+
+    compare_jax_and_py([x], [out], [np.arange(5, dtype=config.floatX)], jax_mode="JAX")

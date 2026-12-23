@@ -415,6 +415,23 @@ def test_blockwise_scan():
     compare_jax_and_py([x, v, a_batched], [ys_batched], test_input_vals, jax_mode="JAX")
 
 
+def test_scan_non_sequence_computed_from_shape():
+    # The length is concrete in the outer graph, and has to stay so in the inner graph
+    x = pt.vector("x")
+    m = pt.matrix("m")
+    ys = scan(
+        lambda row, n: row[: n - row.shape[0]].sum() + pt.arange(n + 1).sum(),
+        sequences=[m],
+        non_sequences=[x.shape[0] * 2],
+        return_updates=False,
+    )
+    test_input_vals = [
+        np.arange(3, dtype=config.floatX),
+        np.arange(12, dtype=config.floatX).reshape(3, 4),
+    ]
+    compare_jax_and_py([x, m], [ys], test_input_vals, jax_mode="JAX")
+
+
 def test_higher_order_derivatives():
     ScanCompatibilityTests.check_higher_order_derivative(mode="JAX")
 

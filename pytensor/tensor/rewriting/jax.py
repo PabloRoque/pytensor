@@ -1,13 +1,25 @@
+import dataclasses
+
 import pytensor.tensor as pt
 from pytensor.compile import optdb
-from pytensor.graph.rewriting.basic import copy_stack_trace, dfs_rewriter, node_rewriter
+from pytensor.graph.basic import Constant
+from pytensor.graph.fg import Output
+from pytensor.graph.replace import clone_replace
+from pytensor.graph.rewriting.basic import (
+    GraphRewriter,
+    copy_stack_trace,
+    dfs_rewriter,
+    node_rewriter,
+)
+from pytensor.scalar.basic import ScalarType
 from pytensor.tensor.basic import MakeVector, get_underlying_scalar_constant_value
 from pytensor.tensor.blockwise import Blockwise, JAXBlockwise, _squeeze_left
 from pytensor.tensor.elemwise import DimShuffle
 from pytensor.tensor.math import Sum
 from pytensor.tensor.rewriting.elemwise import apply_local_dimshuffle_merge
-from pytensor.tensor.shape import Reshape
+from pytensor.tensor.shape import Reshape, Shape, Shape_i
 from pytensor.tensor.subtensor import AdvancedIncSubtensor, AdvancedSubtensor
+from pytensor.tensor.type import TensorType
 from pytensor.tensor.variable import TensorVariable
 
 
@@ -199,3 +211,147 @@ optdb.register(
     "jax",
     position=100,
 )
+
+
+class JAXShapeGraphRewriter(GraphRewriter):
+    """Wrap what is computed from shapes in a `JAXShapeGraph`.
+
+    The shape of a traced value is concrete in JAX, but anything computed from
+    it with a ``jax.numpy`` function is traced again. Arguments that JAX needs
+    to be concrete, such as the bounds of an ``arange`` or of a slice, can then
+    not be computed from shapes. A `JAXShapeGraph` is evaluated while JAX
+    traces the function, so that its output is concrete as well.
+
+    Only scalars and vectors of static length are wrapped, which is what shapes
+    and indices are made of. Larger values computed from shapes, such as
+    ``zeros(x.shape)``, are left for JAX to compile.
+
+    The inputs of an inner graph are traced as well. Those that are a shape, or
+    were computed from shapes, are replaced by the arrays whose shape they read,
+    and computed inside the inner graph instead.
+    """
+
+    def apply(self, fgraph):
+        from pytensor.compile.builders import OpFromGraph
+        from pytensor.conditional.op import LazyIfElse
+        from pytensor.link.jax.dispatch.basic import (
+            jax_funcify,
+            jax_funcify_OpFromGraph,
+        )
+        from pytensor.link.jax.dispatch.shape import JAXShapeGraph
+        from pytensor.scan.op import Scan
+
+        concrete_ops = (Shape, Shape_i, JAXShapeGraph)
+
+        # Variables that only depend on shapes and constants, and the arrays whose shape they read
+        shape_arrays = {}
+        for node in fgraph.toposort():
+            if isinstance(node.op, concrete_ops):
+                shape_arrays[node.outputs[0]] = set(node.inputs)
+            elif all(
+                isinstance(inp, Constant) or inp in shape_arrays for inp in node.inputs
+            ) and all(
+                isinstance(out.type, ScalarType)
+                or (
+                    isinstance(out.type, TensorType)
+                    and out.type.ndim <= 1
+                    and None not in out.type.shape
+                )
+                for out in node.outputs
+            ):
+                arrays = set().union(
+                    *(shape_arrays.get(inp, ()) for inp in node.inputs)
+                )
+                if arrays:
+                    shape_arrays.update(dict.fromkeys(node.outputs, arrays))
+
+        for var, arrays in reversed(shape_arrays.items()):
+            if isinstance(var.owner.op, concrete_ops) or all(
+                isinstance(client.op, Output) or client.outputs[0] in shape_arrays
+                for client, _ in fgraph.clients.get(var, ())
+            ):
+                # Already concrete, or only used in further shape arithmetic
+                continue
+            arrays = list(arrays)
+            inner_arrays = [array.type() for array in arrays]
+            inner_var = clone_replace(var, dict(zip(arrays, inner_arrays, strict=True)))
+            new_var = JAXShapeGraph(inner_arrays, [inner_var])(*arrays)
+            copy_stack_trace(var, new_var)
+            fgraph.replace(var, new_var, reason="jax_shape_graph")
+
+        def move_inside(inner_fgraph, inner_inputs, outer_inputs):
+            # Compute the concrete inputs inside of the inner graph, from the arrays whose
+            # shape they read. Returns the outer inputs that the inner graph needs after that.
+            kept_inputs, new_inputs = [], []
+            for inner, outer in zip(list(inner_inputs), outer_inputs, strict=True):
+                if not isinstance(outer.owner_op, concrete_ops):
+                    kept_inputs.append(outer)
+                    continue
+                inner_arrays = [array.type() for array in outer.owner.inputs]
+                for inner_array in inner_arrays:
+                    inner_fgraph.add_input(inner_array)
+                inner_fgraph.replace(inner, outer.owner.op(*inner_arrays))
+                inner_fgraph.remove_input(inner_fgraph.inputs.index(inner))
+                new_inputs.extend(outer.owner.inputs)
+            self.apply(inner_fgraph)
+            return [*kept_inputs, *new_inputs]
+
+        for node in fgraph.toposort():
+            op = node.op
+            if isinstance(op, Scan):
+                outer_inputs = op.outer_non_seqs(node.inputs)
+            elif isinstance(op, LazyIfElse):
+                outer_inputs = node.inputs[1:]
+            elif (
+                isinstance(op, OpFromGraph)
+                and jax_funcify.dispatch(type(op)) is jax_funcify_OpFromGraph
+            ):
+                # An OpFromGraph that JAX calls as a plain function of its inputs
+                outer_inputs = node.inputs
+            else:
+                continue
+            if not any(isinstance(inp.owner_op, concrete_ops) for inp in outer_inputs):
+                continue
+
+            if isinstance(op, Scan):
+                inner_fgraph = op.fgraph.unfreeze()
+                non_seqs = move_inside(
+                    inner_fgraph, op.inner_non_seqs(inner_fgraph.inputs), outer_inputs
+                )
+                new_inputs = [
+                    *node.inputs[: len(node.inputs) - len(outer_inputs)],
+                    *non_seqs,
+                ]
+                new_op = Scan(
+                    inner_fgraph.inputs,
+                    inner_fgraph.outputs,
+                    dataclasses.replace(op.info, n_non_seqs=len(non_seqs)),
+                    mode=op.mode,
+                    profile=op.profile,
+                    truncate_gradient=op.truncate_gradient,
+                    name=op.name,
+                    allow_gc=op.allow_gc,
+                )
+            elif isinstance(op, LazyIfElse):
+                branches = []
+                for branch in (op.true_branch, op.false_branch):
+                    inner_fgraph = branch.fgraph.unfreeze()
+                    new_inputs = [
+                        node.inputs[0],
+                        *move_inside(inner_fgraph, inner_fgraph.inputs, outer_inputs),
+                    ]
+                    branches.append(branch.clone_with_inner_graph(inner_fgraph))
+                new_op = LazyIfElse(*branches, op.output_types)
+            else:
+                inner_fgraph = op.fgraph.unfreeze()
+                new_inputs = move_inside(
+                    inner_fgraph, inner_fgraph.inputs, outer_inputs
+                )
+                new_op = op.clone_with_inner_graph(inner_fgraph)
+            fgraph.replace_all(
+                zip(node.outputs, new_op(*new_inputs, return_list=True), strict=True),
+                reason="jax_shape_graph",
+            )
+
+
+optdb.register("jax_shape_graph", JAXShapeGraphRewriter(), "jax", position=101)

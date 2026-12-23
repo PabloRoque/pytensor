@@ -1,9 +1,12 @@
+import jax
 import jax.numpy as jnp
+import numpy as np
 
+from pytensor.compile.builders import OpFromGraph
 from pytensor.graph import Constant
 from pytensor.graph.basic import Apply
 from pytensor.graph.op import Op
-from pytensor.link.jax.dispatch.basic import jax_funcify
+from pytensor.link.jax.dispatch.basic import jax_funcify, jax_funcify_OpFromGraph
 from pytensor.tensor.shape import Reshape, Shape, Shape_i, SpecifyShape
 from pytensor.tensor.type import TensorType
 
@@ -28,6 +31,37 @@ def jax_funcify_JAXShapeTuple(op, **kwargs):
     return shape_tuple_fn
 
 
+class JAXShapeGraph(OpFromGraph):
+    """Dummy Op for a graph that depends on its inputs only through their shapes.
+
+    Shapes are concrete while JAX traces a function, so the whole graph is
+    evaluated at that point and its output is concrete as well.
+    """
+
+
+@jax_funcify.register(JAXShapeGraph)
+def jax_funcify_JAXShapeGraph(op, **kwargs):
+    fgraph_fn = jax_funcify_OpFromGraph(op, **kwargs)
+    [dtype] = [out.type.dtype for out in op.fgraph.outputs]
+
+    def shape_graph(*inputs):
+        with jax.ensure_compile_time_eval():
+            return np.asarray(fgraph_fn(*inputs), dtype=dtype)
+
+    return shape_graph
+
+
+def is_concrete_under_tracing(var) -> bool:
+    """Whether JAX knows the value of ``var`` while it traces the function.
+
+    That is the case for constants, for the shape of any traced value, and for
+    what the ``jax_shape_graph`` rewrite computes from shapes.
+    """
+    return isinstance(var, Constant) or isinstance(
+        var.owner_op, Shape | Shape_i | JAXShapeTuple | JAXShapeGraph
+    )
+
+
 SHAPE_NOT_COMPATIBLE = """JAX requires concrete values for the `shape` parameter of `jax.numpy.reshape`.
 Concrete values are either constants:
 
@@ -50,8 +84,7 @@ def assert_shape_argument_jax_compatible(shape):
     value.
 
     """
-    shape_op = shape.owner.op
-    if not isinstance(shape_op, Shape | Shape_i | JAXShapeTuple):
+    if not is_concrete_under_tracing(shape):
         raise NotImplementedError(SHAPE_NOT_COMPATIBLE)
 
 
