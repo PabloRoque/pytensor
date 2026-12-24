@@ -54,12 +54,23 @@ def jax_funcify_JAXShapeGraph(op, **kwargs):
 def is_concrete_under_tracing(var) -> bool:
     """Whether JAX knows the value of ``var`` while it traces the function.
 
-    That is the case for constants, for the shape of any traced value, and for
-    what the ``jax_shape_graph`` rewrite computes from shapes.
+    That is the case for constants, for the shape of any traced value or an
+    entry of it, and for what the ``jax_shape_graph`` rewrite computes from
+    shapes.
     """
-    return isinstance(var, Constant) or isinstance(
-        var.owner_op, Shape | Shape_i | JAXShapeTuple | JAXShapeGraph
-    )
+    from pytensor.tensor.basic import ScalarFromTensor
+    from pytensor.tensor.subtensor import Subtensor
+
+    match var.owner_op_and_inputs:
+        case (Shape() | Shape_i() | JAXShapeTuple() | JAXShapeGraph(), *_):
+            return True
+        case (ScalarFromTensor(), tensor):
+            return is_concrete_under_tracing(tensor)
+        case (Subtensor(), shape, *idxs):
+            return isinstance(shape.owner_op, Shape) and all(
+                isinstance(idx, Constant) for idx in idxs
+            )
+    return isinstance(var, Constant)
 
 
 SHAPE_NOT_COMPATIBLE = """JAX requires concrete values for the `shape` parameter of `jax.numpy.reshape`.

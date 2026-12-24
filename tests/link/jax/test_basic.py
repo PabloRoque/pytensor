@@ -287,3 +287,16 @@ def test_OpFromGraph_input_computed_from_shape():
     out = ofg(x, x.shape[0] - 1)
 
     compare_jax_and_py([x], [out], [np.arange(5, dtype=config.floatX)], jax_mode="JAX")
+
+
+def test_Blockwise_OpFromGraph_input_computed_from_shape():
+    v = vector("v")
+    n = pt.scalar("n", dtype="int64")
+    ofg = OpFromGraph([v, n], [v[:n].sum() + pt.arange(n).sum()], inline=False)
+
+    x = pt.matrix("x")
+    out = pt.vectorize(ofg, signature="(m),()->()")(x, x.shape[1] - 1)
+
+    compare_jax_and_py(
+        [x], [out], [np.arange(12, dtype=config.floatX).reshape(3, 4)], jax_mode="JAX"
+    )
